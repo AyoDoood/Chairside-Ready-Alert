@@ -1,7 +1,7 @@
 {
-  "version": "1.0.95",
+  "version": "1.0.96",
   "release_page_url": "https://github.com/AyoDoood/Chairside-Ready-Alert/releases",
-  "release_notes": "Alerts stay in front until they're read.\n\n- When a Ready arrives, the Chairside Ready Alert window now stays on top of all other apps until someone clicks it. That click marks the alert as read for the sender.\n- On Mac, switching back to the app (clicking its window, its Dock icon, or Cmd-Tab) also counts as reading it.\n- Works the same on Mac and Windows.",
+  "release_notes": "Restart after an update now works the first time.\n\n- After choosing Restart to apply an update, the app sometimes closed and didn't come back, so you had to open it again. The new copy was starting a moment before the old one had finished closing, thought the app was already running, and quit.\n- The new copy now waits for the old one to finish closing, then opens. This fix also covers the update that installs it.\n- Works the same on Mac and Windows.",
   "files": {
     "chairside_ready_alert.py": {
       "url": "https://raw.githubusercontent.com/AyoDoood/chairside-ready-alert/main/chairside_ready_alert.py",

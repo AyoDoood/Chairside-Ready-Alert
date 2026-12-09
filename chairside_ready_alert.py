@@ -123,7 +123,7 @@ _UI_FAMILY: Optional[str] = None
 
 
 APP_TITLE = "Chairside Ready Alert"
-APP_VERSION = "1.0.95"
+APP_VERSION = "1.0.96"
 
 # Maximum number of Ready-log entries shown in the widget. Older entries
 # are dropped from the display (still kept in ready_log.txt for the day).
@@ -497,6 +497,10 @@ class SingleInstanceLock:
         except OSError:
             self.release()
             return False
+
+    @property
+    def held(self) -> bool:
+        return self._fh is not None
 
     def release(self) -> None:
         if not self._fh:
@@ -4876,7 +4880,15 @@ class ChairsideReadyAlertApp:
         except Exception:
             pass
         try:
-            subprocess.Popen([sys.executable, "-u", script_path], cwd=working_dir)
+            # --after-update tells the new process to WAIT for this one to exit
+            # and release the single-instance lock. Without it the child often
+            # started while this process was still shutting down, saw the lock
+            # held, sent a focus ping to the dying window and quit -- so nothing
+            # was running afterwards and the user had to launch it again.
+            subprocess.Popen(
+                [sys.executable, "-u", script_path, AFTER_UPDATE_FLAG, str(os.getpid())],
+                cwd=working_dir,
+            )
         except Exception as exc:
             messagebox.showwarning(
                 APP_TITLE,
@@ -7634,11 +7646,107 @@ def _notify_existing_instance_focus() -> bool:
 
 
 
+AFTER_UPDATE_FLAG = "--after-update"
+AFTER_UPDATE_WAIT_SECONDS = 30.0
+
+
+def _after_update_parent_pid() -> Optional[int]:
+    """PID of the pre-update instance when launched by _restart_after_update."""
+    argv = sys.argv[1:]
+    if AFTER_UPDATE_FLAG not in argv:
+        return None
+    i = argv.index(AFTER_UPDATE_FLAG)
+    try:
+        return int(argv[i + 1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _wait_for_lock_after_update(lock_path: str, parent_pid: int) -> Optional["SingleInstanceLock"]:
+    """Retry the instance lock while the old (updating) instance shuts down.
+    Returns the held lock, or None if it never became free in time."""
+    deadline = time.monotonic() + AFTER_UPDATE_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        lock = SingleInstanceLock(lock_path)
+        if lock.acquire():
+            return lock
+        if parent_pid > 0 and not _pid_is_alive(parent_pid):
+            # Old instance is gone yet the lock is still held: someone else
+            # owns it (or it is stale) -- one last try, then normal handling.
+            time.sleep(0.5)
+            lock = SingleInstanceLock(lock_path)
+            return lock if lock.acquire() else None
+        time.sleep(0.25)
+    _append_startup_log(
+        f"Restart after update: lock still held after {AFTER_UPDATE_WAIT_SECONDS:.0f}s "
+        f"(old PID {parent_pid}, alive={bool(parent_pid) and _pid_is_alive(parent_pid)})."
+    )
+    return None
+
+
+def _parent_image_path_windows(pid: int) -> Optional[str]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buf))
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _launched_by_lock_owner(lock_path: str) -> Optional[int]:
+    """Legacy restart detection for updates installed by 1.0.95 and older,
+    whose updater relaunched WITHOUT --after-update. Returns the parent PID if
+    our parent process is the running instance that holds the lock (so this
+    launch is a restart-after-update, not a user double-launch), else None."""
+    try:
+        ppid = os.getppid()
+    except Exception:
+        return None
+    if ppid <= 1:
+        return None
+    if sys.platform == "win32":
+        # The lock byte is unreadable while held on Windows; a user launch comes
+        # from Explorer / a shortcut, never from the same Python executable.
+        image = _parent_image_path_windows(ppid)
+        if image and os.path.normcase(os.path.abspath(image)) == os.path.normcase(
+            os.path.abspath(sys.executable)
+        ):
+            return ppid
+        return None
+    return ppid if _read_lock_pid(lock_path) == ppid else None
+
+
 def main() -> None:
     _append_startup_log("starting main()")
     lock_path = os.path.join(_user_data_dir(), INSTANCE_LOCK_FILE)
     lock = SingleInstanceLock(lock_path)
-    if not lock.acquire():
+    parent_pid = _after_update_parent_pid()
+    if parent_pid is None and not lock.acquire():
+        parent_pid = _launched_by_lock_owner(lock_path)
+    if parent_pid is not None and not lock.held and not lock.acquire():
+        # Relaunched by the updater: the old instance is still closing and
+        # holds the lock. Wait for it instead of treating this as a second
+        # launch (which pinged the dying window and quit).
+        _append_startup_log(f"Restart after update: waiting for old instance (PID {parent_pid}) to exit.")
+        waited = _wait_for_lock_after_update(lock_path, parent_pid)
+        if waited is not None:
+            lock = waited
+            _append_startup_log("Restart after update: old instance exited; continuing startup.")
+        else:
+            lock = SingleInstanceLock(lock_path)
+    if not lock.held and not lock.acquire():
         _append_startup_log("Second launch blocked by single-instance lock.")
         if _notify_existing_instance_focus():
             return
