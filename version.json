@@ -1,7 +1,7 @@
 {
-  "version": "1.0.92",
+  "version": "1.0.93",
   "release_page_url": "https://github.com/AyoDoood/Chairside-Ready-Alert/releases",
-  "release_notes": "Shorter \"Sent to\" lines.\n\n- In Ready Messages, \"Sent to\" now shows a small circle with initials for each computer (for example: Sent to DP R1 R2) instead of the full names. If there are too many to fit, the rest show as \"+N\".",
+  "release_notes": "Read receipts for Ready alerts.\n\n- When a station clicks its window after a Ready arrives, the sender sees it was read. In Ready Messages, each station's initials circle in \"Sent to\" starts gray and turns colored once that station has read it.\n- Your latest send shows \"Read: Room 1, Room 2\", adding names as more stations read it. Hover over a Sent row to see when each station read it.\n- The Ready button briefly shows \"Read by ...\" when someone reads your alert.\n- On the receiving station, the NEW tag changes to SEEN after a click.\n- All stations need this update for read receipts to show.",
   "files": {
     "chairside_ready_alert.py": {
       "url": "https://raw.githubusercontent.com/AyoDoood/chairside-ready-alert/main/chairside_ready_alert.py",

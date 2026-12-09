@@ -123,7 +123,7 @@ _UI_FAMILY: Optional[str] = None
 
 
 APP_TITLE = "Chairside Ready Alert"
-APP_VERSION = "1.0.92"
+APP_VERSION = "1.0.93"
 
 # Maximum number of Ready-log entries shown in the widget. Older entries
 # are dropped from the display (still kept in ready_log.txt for the day).
@@ -725,6 +725,16 @@ def _split_log_line(text: str) -> tuple[str, str]:
     if ts.startswith("[") and ts.endswith("]"):
         ts = ts[1:-1].strip()
     return body.strip(), ts
+
+
+def _new_msg_id() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+def _clean_msg_id(value) -> str:
+    """A Ready's id from the wire: short hex only, else ''."""
+    v = str(value or "").strip().lower()
+    return v if 8 <= len(v) <= 32 and all(c in "0123456789abcdef" for c in v) else ""
 
 
 def _strip_seconds_from_ts(ts: str) -> str:
@@ -1455,6 +1465,8 @@ class MessageServer:
                     self.ui_queue.put(("status", f"Registered: {label}"))
                 elif msg_type == "chat":
                     self._relay_chat(payload)
+                elif msg_type == "read":
+                    self._relay_read(payload)
                 elif msg_type == "ping":
                     self._send_json(client_sock, {"type": "pong", "ts": time.time()})
             if rejected_duplicate:
@@ -1489,11 +1501,33 @@ class MessageServer:
             "alert_sound": payload.get("alert_sound", ""),
             "alert_volume": payload.get("alert_volume", 70),
         }
+        # 1.0.93 read receipts: the receiver echoes this id back in a
+        # "read" message. Older senders don't set one; older relays drop it
+        # (those Readys simply never show as read).
+        msg_id = _clean_msg_id(payload.get("id"))
+        if msg_id:
+            envelope["id"] = msg_id
         with self.lock:
             if "ALL" in targets:
                 sockets = list(self.client_sockets)
             else:
                 sockets = self._resolve_target_sockets(targets)
+        for sock in sockets:
+            self._send_json(sock, envelope)
+
+    def _relay_read(self, payload: dict) -> None:
+        """Deliver a read receipt ("Room 2 has read Ready <id>") to the
+        station that sent that Ready. Never broadcast: "to" names exactly
+        one station, and ALL is ignored."""
+        msg_id = _clean_msg_id(payload.get("id"))
+        reader = str(payload.get("from", "")).strip()[:64]
+        to = payload.get("to")
+        to = [str(x) for x in to if str(x) != "ALL"][:1] if isinstance(to, list) else []
+        if not (msg_id and reader and to):
+            return
+        envelope = {"type": "read", "from": reader, "to": to, "id": msg_id}
+        with self.lock:
+            sockets = self._resolve_target_sockets(to)
         for sock in sockets:
             self._send_json(sock, envelope)
 
@@ -1566,7 +1600,15 @@ class MessageClient:
                     pass
                 self.sock = None
 
-    def send_chat(self, targets, text: str, alert_sound: str = "", alert_volume: int = 70) -> None:
+    def send_read(self, to_label: str, msg_id: str) -> bool:
+        """Read receipt for an incoming Ready. False if not connected."""
+        if self.sock is None:
+            return False
+        self._send_json({"type": "read", "from": self.label, "to": [to_label], "id": msg_id})
+        return True
+
+    def send_chat(self, targets, text: str, alert_sound: str = "", alert_volume: int = 70,
+                  msg_id: str = "") -> None:
         payload = {
             "type": "chat",
             "from": self.label,
@@ -1578,6 +1620,8 @@ class MessageClient:
             "alert_sound": alert_sound,
             "alert_volume": alert_volume,
         }
+        if msg_id:
+            payload["id"] = msg_id
         self._send_json(payload)
 
     def _run(self) -> None:
@@ -2178,7 +2222,16 @@ class ReadyLog(tk.Canvas):
     alert stands out both visually and by sitting lowest in the box. Same
     ordering rule the app has used since outgoing lines were introduced.
 
-    Entries: ("in", sender, ts) | ("out", targets, ts) | ("raw", text, "").
+    Read receipts (1.0.93): each entry's 4th field is a mutable dict shared
+    with the app. Outgoing: {"id", "targets", "read": {station: time}} --
+    a target's initials circle is gray until that station reads it, then
+    turns the theme color; the latest send also gets a "Read: ..." line and
+    every send row has a hover tooltip with read times. Incoming:
+    {"id", "seen"} -- the newest card's NEW pill becomes SEEN once someone
+    clicks this window.
+
+    Entries: ("in", sender, ts, meta) | ("out", targets, ts, meta) |
+    ("raw", text, "", {}).
     """
 
     ARRIVE_SEC = 1.2
@@ -2195,7 +2248,15 @@ class ReadyLog(tk.Canvas):
         self._fonts: dict = {}
         # Wall-clock receive time of the newest incoming Ready, for its age.
         self._newest_recv: Optional[float] = None
+        # The most recent send's meta: it gets the "Read: ..." line.
+        self.latest_out: Optional[dict] = None
+        # (y0, y1, meta) of each drawn send row, for the hover tooltip.
+        self._out_hits: list = []
+        self._tip: Optional[tk.Toplevel] = None
+        self._tip_meta: Optional[dict] = None
         self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", lambda _e: self._hide_tip())
         self.after(20_000, self._age_tick)
 
     def _age_tick(self) -> None:
@@ -2231,8 +2292,9 @@ class ReadyLog(tk.Canvas):
         return f"{hrs} hr {mins} min ago" if mins else f"{hrs} hr ago"
 
     # ---- model ----
-    def add_incoming(self, sender: str, ts: str, animate: bool = True) -> None:
-        self.entries.append(("in", sender, ts))
+    def add_incoming(self, sender: str, ts: str, animate: bool = True,
+                     meta: Optional[dict] = None) -> None:
+        self.entries.append(("in", sender, ts, meta if meta is not None else {}))
         # Live arrivals use OUR receive time (the ts comes from the sender's
         # clock, which may be off); replayed ones only have the clock time.
         self._newest_recv = time.time() if animate else self._ts_to_epoch(ts)
@@ -2240,17 +2302,27 @@ class ReadyLog(tk.Canvas):
             self._arrive_t0 = time.monotonic()
         self._kick()
 
-    def add_outgoing(self, targets: str, ts: str, animate: bool = True) -> None:
-        entry = ("out", targets, ts)
+    def add_outgoing(self, targets: str, ts: str, animate: bool = True,
+                     meta: Optional[dict] = None) -> None:
+        meta = meta if meta is not None else {}
+        entry = ("out", targets, ts, meta)
         self._insert_outgoing(entry)
+        self.latest_out = meta
         if animate:
             self._sent_entry, self._sent_t0 = entry, time.monotonic()
         self._kick()
 
-    def _draw_target_badges(self, names: list, x: float, cy: float, max_x: float) -> None:
+    def _draw_target_badges(self, names: list, x: float, cy: float, max_x: float,
+                            read: Optional[dict] = None, track: bool = False) -> None:
+        """Initials circles. With track=True (a send that carries a receipt
+        id) a circle is gray until that station has read the Ready, then
+        the theme color."""
         th = self.th
         d, sp = _px(19), _px(4)
         fill = _mix(th["accent"], th["card_bg"], 0.15)
+        gray_fill = _mix(th["sub"], th["card_bg"], 0.72)
+        gray_text = _mix(th["sub"], th["card_bg"], 0.1)
+        read_l = {str(k).lower() for k in (read or {})}
         more_f = self._font(9, "bold")
         n = len(names)
         fit = 0
@@ -2261,15 +2333,18 @@ class ReadyLog(tk.Canvas):
                 break
         for name in names[:fit]:
             ini = _initials(name)
-            _oval(self, x, cy - d / 2, x + d, cy + d / 2, fill=fill, outline="")
-            self.create_text(x + d / 2, cy, text=ini, fill=th["accent_text"],
+            done = (not track) or name.lower() in read_l
+            _oval(self, x, cy - d / 2, x + d, cy + d / 2, fill=fill if done else gray_fill,
+                  outline="")
+            self.create_text(x + d / 2, cy, text=ini,
+                             fill=th["accent_text"] if done else gray_text,
                              font=self._font(7 if len(ini) > 2 else 8, "bold"))
             x += d + sp
         if fit < n:
             self.create_text(x, cy, text=f"+{n - fit}", anchor="w", fill=th["sub"], font=more_f)
 
     def add_raw(self, text: str) -> None:
-        self._insert_outgoing(("raw", text, ""))
+        self._insert_outgoing(("raw", text, "", {}))
         self._kick()
 
     def _insert_outgoing(self, entry: tuple) -> None:
@@ -2289,7 +2364,79 @@ class ReadyLog(tk.Canvas):
     def clear(self) -> None:
         self.entries.clear()
         self._newest_recv = None
+        self.latest_out = None
+        self._hide_tip()
         self._draw()
+
+    def refresh(self) -> None:
+        """Redraw after a read receipt changed some entry's meta."""
+        if self._after_id is None:
+            self._draw()
+        if self._tip is not None and self._tip_meta is not None:
+            meta = self._tip_meta
+            self._hide_tip()
+            self._show_tip(meta)
+
+    # ---- read-receipt tooltip ----
+    @staticmethod
+    def read_summary(meta: dict) -> str:
+        """Tooltip text for a send: each target's read time or 'Not read yet'."""
+        read = meta.get("read") or {}
+        targets = meta.get("targets")
+        if targets == "ALL" or not isinstance(targets, list):
+            if not read:
+                return "Not read yet"
+            return "\n".join(f"{n}  --  Read {t}" for n, t in read.items())
+        lower = {str(k).lower(): v for k, v in read.items()}
+        return "\n".join(
+            f"{n}  --  Read {lower[n.lower()]}" if n.lower() in lower else f"{n}  --  Not read yet"
+            for n in targets)
+
+    def _on_motion(self, e: tk.Event) -> None:
+        for y0, y1, meta in self._out_hits:
+            if y0 <= e.y <= y1:
+                if self._tip_meta is not meta:
+                    self._hide_tip()
+                    self._show_tip(meta)
+                if self._tip is not None:
+                    try:
+                        self._tip.geometry(f"+{e.x_root + _dz(14)}+{e.y_root + _dz(16)}")
+                    except tk.TclError:
+                        pass
+                return
+        self._hide_tip()
+
+    def _show_tip(self, meta: dict) -> None:
+        if not meta.get("id"):
+            return
+        th = self.th
+        try:
+            tip = tk.Toplevel(self)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            try:
+                tip.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            border = th.get("card_border", "#cbd5e1")
+            tip.configure(bg=border)
+            tk.Label(tip, text=self.read_summary(meta), justify="left",
+                     bg=th["card_bg"], fg=th["text"], font=self._font(10),
+                     padx=_dz(9), pady=_dz(6)).pack(padx=1, pady=1)
+            x, y = self.winfo_pointerxy()
+            tip.geometry(f"+{x + _dz(14)}+{y + _dz(16)}")
+            tip.deiconify()
+        except tk.TclError:
+            return
+        self._tip, self._tip_meta = tip, meta
+
+    def _hide_tip(self) -> None:
+        tip, self._tip, self._tip_meta = self._tip, None, None
+        if tip is not None:
+            try:
+                tip.destroy()
+            except tk.TclError:
+                pass
 
     def set_theme(self, theme: dict) -> None:
         self.th = theme
@@ -2342,9 +2489,12 @@ class ReadyLog(tk.Canvas):
                              fill=_mix(sub, card, 0.25), font=self._font(11))
             return
         rows = list(self.entries)
+        self._out_hits = []
         y = H - _px(4)
         if rows[-1][0] == "in":
-            _, name, ts = rows.pop()
+            _, name, ts, nmeta = rows.pop()
+            seen = bool(nmeta.get("seen"))
+            pill = "SEEN" if seen else "NEW"
             k = min(1.0, (time.monotonic() - self._arrive_t0) / 0.9)
             ch = _px(62)
             slide = 1 - (1 - k) ** 3
@@ -2364,7 +2514,7 @@ class ReadyLog(tk.Canvas):
             self.create_text(ax, ay, text=_initials(name), fill=th["accent_text"],
                              font=self._font(11, "bold"))
             pill_f = self._font(9, "bold")
-            pill_w = pill_f.measure("NEW") + _px(22)
+            pill_w = pill_f.measure(pill) + _px(22)
             ts_f = self._font(11, "bold")
             name_f = self._font(16, "bold")
             tx = ax + ar + _px(13)  # = _px(66); older rows align to this
@@ -2378,10 +2528,17 @@ class ReadyLog(tk.Canvas):
             self.create_text(tx, ay + _px(12), text="is ready for you", anchor="w",
                              fill=sub, font=self._font(10))
             px0 = right - pill_w
-            _rrect(self, px0, ay + _px(3), px0 + pill_w, ay + _px(21), _px(9),
-                   fill=th["accent"], outline="")
-            self.create_text(px0 + pill_w / 2, ay + _px(12), text="NEW",
-                             fill=th["accent_text"], font=pill_f)
+            if seen:
+                # Quiet once someone here clicked the window (read receipt sent).
+                _rrect(self, px0, ay + _px(3), px0 + pill_w, ay + _px(21), _px(9),
+                       fill=_mix(sub, bgc, 0.78), outline="")
+                self.create_text(px0 + pill_w / 2, ay + _px(12), text=pill,
+                                 fill=_mix(sub, bgc, 0.05), font=pill_f)
+            else:
+                _rrect(self, px0, ay + _px(3), px0 + pill_w, ay + _px(21), _px(9),
+                       fill=th["accent"], outline="")
+                self.create_text(px0 + pill_w / 2, ay + _px(12), text=pill,
+                                 fill=th["accent_text"], font=pill_f)
             y = y0 - _px(6)
         # Older rows above, newest first going up. Their text lines up with
         # the newest card's name (tx); only sent rows get an icon (an arrow,
@@ -2389,16 +2546,24 @@ class ReadyLog(tk.Canvas):
         tx = _px(66)
         first_in = True
         for entry in reversed(rows):
-            kind, text, ts = entry
+            kind, text, ts, meta = entry
+            read_line = ""
             if kind == "in":
                 big = first_in
                 first_in = False
                 rh = _px(32 if big else 28)
             else:
                 rh = _px(26)
+                if kind == "out" and meta is self.latest_out and meta.get("read"):
+                    read_line = "Read: " + ", ".join(meta["read"])
+                    rh = _px(42)
             if y - rh < 0:
                 break
             cy = y - rh / 2
+            if read_line:
+                cy = y - rh + _px(14)
+            if kind == "out" and meta.get("id"):
+                self._out_hits.append((y - rh, y, meta))
             ts_f = self._font(10 if kind == "in" else 9)
             ts_w = ts_f.measure(ts) if ts else 0
             gap = _px(10)
@@ -2410,7 +2575,7 @@ class ReadyLog(tk.Canvas):
                 rx = tx + nf.measure(shown) + _px(6)
                 self.create_text(rx, cy, text="ready", anchor="w", fill=sub, font=rf)
             else:
-                if entry == self._sent_entry:
+                if entry is self._sent_entry:
                     k = min(1.0, (time.monotonic() - self._sent_t0) / 1.0)
                     if k < 1:
                         _rrect(self, _px(14), y - rh + 2, W - _px(10), y - 2, _px(8),
@@ -2423,16 +2588,30 @@ class ReadyLog(tk.Canvas):
                                      width=1.8 * _DPI_ZOOM, capstyle="round", joinstyle="round")
                 f = self._font(10)
                 names = [n.strip() for n in text.split(",") if n.strip()] if kind == "out" else []
+                track = bool(meta.get("id"))
                 if names and names != ["All"]:
                     # "Sent to (DP) (R1) (R2)": a small accent circle with
                     # initials per station (user request), "+N" if they don't fit.
+                    # Gray until that station has read it (1.0.93).
                     self.create_text(tx, cy, text="Sent to", anchor="w", fill=sub, font=f)
                     self._draw_target_badges(names, tx + f.measure("Sent to") + _px(6), cy,
-                                             right - ts_w - gap)
+                                             right - ts_w - gap, meta.get("read"), track)
+                elif names == ["All"] and track and meta.get("read"):
+                    # Sent to everyone: "Sent to All" + a colored circle per reader.
+                    self.create_text(tx, cy, text="Sent to All", anchor="w", fill=sub, font=f)
+                    self._draw_target_badges(list(meta["read"]),
+                                             tx + f.measure("Sent to All") + _px(8), cy,
+                                             right - ts_w - gap, meta["read"], True)
                 else:
                     label = ("Sent to " + text) if kind == "out" else text
                     shown = _elide(f, label, right - ts_w - gap - tx)
                     self.create_text(tx, cy, text=shown, anchor="w", fill=sub, font=f)
+            if read_line:
+                rf = self._font(9, "bold")
+                _draw_check(self, tx + _px(5), y - _px(11), _px(9), th["accent"], width=_px(2))
+                self.create_text(tx + _px(14), y - _px(11),
+                                 text=_elide(rf, read_line, right - tx - _px(14)),
+                                 anchor="w", fill=th["accent"], font=rf)
             if ts:
                 self.create_text(right, cy, text=ts, anchor="e", fill=sub, font=ts_f)
             self.create_line(tx, y - rh, right, y - rh, fill=border)
@@ -3006,6 +3185,17 @@ class ChairsideReadyAlertApp:
         if not self._has_real_station_label():
             self.root.after(800, self._prompt_station_setup_if_needed)
         self._sync_autostart_state()
+        # Read receipts (1.0.93). Each Ready carries an id; the meta dicts
+        # below are shared with the ReadyLog entries, so updating one and
+        # calling self.log.refresh() redraws it. Saved per day in
+        # ready_receipts.json (see _save_receipts).
+        self._receipts_out: list[dict] = []
+        self._receipts_in: list[dict] = []
+        self._out_by_id: dict[str, dict] = {}
+        self._out_sent_mono: dict[str, float] = {}
+        self._pending_receipts: list[list] = []  # [sender, id, tries]
+        # Any click in the main window marks incoming Readys as read.
+        self.root.bind_all("<ButtonPress-1>", self._on_any_click, add="+")
         # Restore today's Ready log (if any) and start the daily-rollover timer.
         # Must run after _build_ui creates self.log.
         self._load_ready_log()
@@ -6013,7 +6203,8 @@ class ChairsideReadyAlertApp:
             self._diag_text.see("end")
             self._diag_text.configure(state="disabled")
 
-    def _append_ready_log(self, text: str, persist: bool = True) -> None:
+    def _append_ready_log(self, text: str, persist: bool = True,
+                          meta: Optional[dict] = None) -> None:
         """Outgoing Ready log path ("Sent → Room 2, Doctor\t[10:45 AM]").
         Shown as a small muted line inserted ABOVE the two newest incoming
         Readys (ReadyLog._insert_outgoing), which stay pinned to the bottom of
@@ -6026,10 +6217,19 @@ class ChairsideReadyAlertApp:
         body, ts = _split_log_line(text)
         if body.startswith("Sent → "):
             body = body[len("Sent → "):]
-        self.log.add_outgoing(body, ts, animate=persist)
+        meta = meta if meta is not None else {}
+        if meta.get("id"):
+            meta["text"], meta["ts"] = body, ts
+            self._receipts_out.append(meta)
+            self._out_by_id[meta["id"]] = meta
+            if persist:
+                self._out_sent_mono[meta["id"]] = time.monotonic()
+        self.log.add_outgoing(body, ts, animate=persist, meta=meta)
         self._trim_log_to_max_entries()
         if persist:
             self._persist_ready_log_line(text, direction="OUT")
+            if meta.get("id"):
+                self._save_receipts()
 
     # ---------- Persistent Ready log (survives restart, resets daily) ----------
     #
@@ -6134,6 +6334,8 @@ class ChairsideReadyAlertApp:
             return
         if len(lines) < 2:
             return  # Just a header, no body.
+        saved_out, saved_in = self._read_saved_receipts()
+        oi = ii = 0
         for line in lines[1:]:
             if not line:
                 continue
@@ -6144,10 +6346,15 @@ class ChairsideReadyAlertApp:
                 # reorders pre-1.0.62 '[ts] body' entries into 'body  [ts]'
                 # so the timestamp displays on the right consistently even
                 # for today's data persisted before the upgrade.
-                self._append_incoming_ready_log(
-                    _migrate_old_log_line(line[len("IN\t"):]),
-                    animate=False, persist=False,
-                )
+                text = _migrate_old_log_line(line[len("IN\t"):])
+                body, ts = _split_log_line(text)
+                sender = body[:-len(": Ready")] if body.endswith(": Ready") else body
+                rec, ii = self._take_saved(
+                    saved_in, ii, lambda d: d["sender"] == sender and d["ts"] == ts)
+                # Nothing to re-send for Readys read before the restart.
+                if rec is not None and rec.get("seen"):
+                    rec["receipt_sent"] = True
+                self._append_incoming_ready_log(text, animate=False, persist=False, meta=rec)
             elif line.startswith("OUT\t"):
                 # Outgoing — replay through the same insert-above-emphasis
                 # path that the live send uses, but skip re-persisting.
@@ -6158,7 +6365,12 @@ class ChairsideReadyAlertApp:
                 migrated = _migrate_old_log_line(line[len("OUT\t"):])
                 if migrated.startswith("Ready → "):
                     migrated = "Sent → " + migrated[len("Ready → "):]
-                self._append_ready_log(migrated, persist=False)
+                body, ts = _split_log_line(migrated)
+                if body.startswith("Sent → "):
+                    body = body[len("Sent → "):]
+                rec, oi = self._take_saved(
+                    saved_out, oi, lambda d: d["text"] == body and d["ts"] == ts)
+                self._append_ready_log(migrated, persist=False, meta=rec)
             else:
                 # Legacy v1.0.38 row (no prefix) -- best-effort plain row.
                 body, ts = _split_log_line(line)
@@ -6173,8 +6385,15 @@ class ChairsideReadyAlertApp:
             today = _today_iso()
             last = getattr(self, "_last_log_date", today)
             if today != last:
-                # New day — clear the log.
+                # New day — clear the log and its read receipts.
                 self.log.clear()
+                self._receipts_out, self._receipts_in = [], []
+                self._out_by_id.clear()
+                self._out_sent_mono.clear()
+                try:
+                    os.remove(self._receipts_path())
+                except OSError:
+                    pass
                 # Wipe the persistent file — next append will rewrite the header.
                 try:
                     os.remove(self._ready_log_path())
@@ -6192,6 +6411,7 @@ class ChairsideReadyAlertApp:
 
     def _append_incoming_ready_log(
         self, text: str, animate: bool = True, persist: bool = True,
+        meta: Optional[dict] = None,
     ) -> None:
         """Append an INCOMING Ready ("Room 3: Ready\t[10:47 AM]"). It becomes
         the big highlighted card at the bottom of the log; the previous
@@ -6207,10 +6427,157 @@ class ChairsideReadyAlertApp:
         don't re-write what we just read."""
         body, ts = _split_log_line(text)
         sender = body[:-len(": Ready")] if body.endswith(": Ready") else body
-        self.log.add_incoming(sender, ts, animate=animate)
+        meta = meta if meta is not None else {}
+        if meta.get("id"):
+            meta["sender"], meta["ts"] = sender, ts
+            meta.setdefault("seen", False)
+            self._receipts_in.append(meta)
+        self.log.add_incoming(sender, ts, animate=animate, meta=meta)
         self._trim_log_to_max_entries()
         if persist:
             self._persist_ready_log_line(text, direction="IN")
+            if meta.get("id"):
+                self._save_receipts()
+
+    # ---------- Read receipts (1.0.93) ----------
+    #
+    # Sender: every Ready carries a short random "id". Receiver: the first
+    # click anywhere in the main window (or sending a Ready) marks all
+    # unread incoming Readys as seen and sends {"type": "read", "from": me,
+    # "to": [sender], "id": id} to the sender's server, which relays it to
+    # the sender (MessageServer._relay_read). Sender: the target's initials
+    # circle turns from gray to the theme color, the latest send shows
+    # "Read: Room 1, Room 2", and the Ready button flashes "Read by ..."
+    # for a couple of minutes after a send. Peers on 1.0.92 or older send
+    # no ids / receipts, so their circles just stay gray.
+    #
+    # Persistence: a sidecar <user_data_dir>/ready_receipts.json for the
+    # day ({"date", "out": [...], "in": [...]}), so older app versions
+    # reading ready_log.txt see nothing new. _load_ready_log matches each
+    # replayed IN/OUT line to its record by text + time, in order.
+
+    def _receipts_path(self) -> str:
+        return os.path.join(_user_data_dir(), "ready_receipts.json")
+
+    def _save_receipts(self) -> None:
+        path = self._receipts_path()
+        data = {"date": _today_iso(), "out": self._receipts_out, "in": self._receipts_in}
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def _read_saved_receipts(self) -> tuple[list, list]:
+        try:
+            with open(self._receipts_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return [], []
+        if not isinstance(data, dict) or data.get("date") != _today_iso():
+            return [], []
+
+        def good(items, keys):
+            return [d for d in (items if isinstance(items, list) else [])
+                    if isinstance(d, dict) and _clean_msg_id(d.get("id")) and all(k in d for k in keys)]
+        out = good(data.get("out"), ("text", "ts"))
+        for d in out:
+            if not isinstance(d.get("read"), dict):
+                d["read"] = {}
+        return out, good(data.get("in"), ("sender", "ts"))
+
+    @staticmethod
+    def _take_saved(saved: list, start: int, match) -> tuple[Optional[dict], int]:
+        """Next saved record at or after start that matches; (rec, next_start)."""
+        for j in range(start, len(saved)):
+            if match(saved[j]):
+                return saved[j], j + 1
+        return None, start
+
+    def _on_any_click(self, e: tk.Event) -> None:
+        w = e.widget
+        if not isinstance(w, tk.Misc):
+            return
+        try:
+            if w.winfo_toplevel() is not self.root:
+                return
+        except (tk.TclError, KeyError):
+            return
+        # Picking stations or nudging the volume isn't "reading" the alert.
+        if isinstance(w, (StationChip, VolumeSlider)):
+            return
+        self._mark_incoming_read()
+
+    def _mark_incoming_read(self) -> None:
+        changed = False
+        for entry in self.log.entries:
+            if entry[0] == "in" and not entry[3].get("seen"):
+                entry[3]["seen"] = True
+                changed = True
+        for meta in self._receipts_in:
+            if meta.get("receipt_sent"):
+                continue
+            meta["seen"] = True
+            meta["receipt_sent"] = True
+            changed = True
+            self._send_read_receipt(meta["sender"], meta["id"])
+        if changed:
+            self._save_receipts()
+            self.log.refresh()
+
+    def _send_read_receipt(self, sender: str, msg_id: str, tries: int = 0) -> None:
+        # Straight to the sender's own server (it relays to the sender's
+        # loopback client); else via our own server, which the sender is
+        # also connected to in the full mesh.
+        ip = self._ip_for_label(sender)
+        for client in (self.peer_clients.get(ip) if ip else None, self.peer_clients.get("127.0.0.1")):
+            if client is not None and client.send_read(sender, msg_id):
+                self._append_diag(f"Read receipt sent to {sender}")
+                return
+        if tries < 24:  # retry every 5s for ~2 min while reconnecting
+            if not self._pending_receipts:
+                self.root.after(5000, self._retry_pending_receipts)
+            self._pending_receipts.append([sender, msg_id, tries + 1])
+        else:
+            self._append_diag(f"Read receipt to {sender} not delivered (not connected)")
+
+    def _retry_pending_receipts(self) -> None:
+        pending, self._pending_receipts = self._pending_receipts, []
+        for sender, msg_id, tries in pending:
+            self._send_read_receipt(sender, msg_id, tries)
+
+    def _on_read_receipt(self, payload: dict) -> None:
+        msg_id = _clean_msg_id(payload.get("id"))
+        reader = str(payload.get("from", "")).strip()
+        meta = self._out_by_id.get(msg_id)
+        if meta is None or not reader or reader.lower() == self.label_var.get().strip().lower():
+            return
+        targets = meta.get("targets")
+        if isinstance(targets, list):
+            # Store the name exactly as it was sent to (badges match on it).
+            name = next((t for t in targets if t.lower() == reader.lower()), None)
+            if name is None:
+                return
+        else:
+            name = reader
+        if name in meta["read"]:
+            return
+        meta["read"][name] = now_str_short()
+        self._append_diag(f"{name} read your Ready ({meta.get('ts', '')})")
+        self._save_receipts()
+        self.log.refresh()
+        sent = self._out_sent_mono.get(msg_id)
+        btn = getattr(self, "_ready_btn_widget", None)
+        if (btn is not None and meta is self.log.latest_out and sent is not None
+                and time.monotonic() - sent < 120):
+            try:
+                btn.show_sent("Read by " + ", ".join(meta["read"]))
+            except tk.TclError:
+                pass
+    # ---------- end read receipts ----------
 
     def _open_connection_log_window(self) -> None:
         if self._diag_win is not None and self._diag_win.winfo_exists():
@@ -6600,8 +6967,12 @@ class ChairsideReadyAlertApp:
                 "wait a moment and tap Ready again.",
             )
             return
-        client.send_chat(targets, message, self.alert_sound_var.get(), int(self.alert_volume_var.get()))
-        self._append_ready_log(f"Sent → {', '.join(targets)}\t[{now_str_short()}]")
+        msg_id = _new_msg_id()
+        client.send_chat(targets, message, self.alert_sound_var.get(), int(self.alert_volume_var.get()),
+                         msg_id=msg_id)
+        self._mark_incoming_read()  # replying means they saw it
+        self._append_ready_log(f"Sent → {', '.join(targets)}\t[{now_str_short()}]",
+                               meta={"id": msg_id, "targets": list(targets), "read": {}})
         self._show_ready_sent(targets[0] if len(targets) == 1 else f"{len(targets)} stations")
         self._maybe_trigger_whimsy()
 
@@ -6628,8 +6999,11 @@ class ChairsideReadyAlertApp:
                 "Reconnecting after an idle or sleep gap — wait a moment and tap Ready again.",
             )
             return
-        client.send_chat(["ALL"], message)
-        self._append_ready_log(f"Sent → All\t[{now_str_short()}]")
+        msg_id = _new_msg_id()
+        client.send_chat(["ALL"], message, msg_id=msg_id)
+        self._mark_incoming_read()
+        self._append_ready_log(f"Sent → All\t[{now_str_short()}]",
+                               meta={"id": msg_id, "targets": "ALL", "read": {}})
         self._show_ready_sent("all stations")
         self._maybe_trigger_whimsy()
 
@@ -6789,6 +7163,13 @@ class ChairsideReadyAlertApp:
             self._refresh_lan_status_banner()
             return
 
+        if msg_type == "read":
+            me = self.label_var.get().strip()
+            to = payload.get("to") or []
+            if isinstance(to, list) and any(str(t).strip().lower() == me.lower() for t in to):
+                self._on_read_receipt(payload)
+            return
+
         if msg_type == "chat":
             sender = payload.get("from", "Unknown")
             text = payload.get("message", "")
@@ -6810,7 +7191,12 @@ class ChairsideReadyAlertApp:
                 if self._is_locked_out():
                     self._append_diag(f"Incoming Ready from {sender} dropped: trial expired (purchase to re-enable).")
                     return
-                self._append_incoming_ready_log(f"{sender}: Ready\t[{ts}]")
+                msg_id = _clean_msg_id(payload.get("id"))
+                if str(sender).strip().lower() == me.strip().lower():
+                    msg_id = ""  # our own "All" echo: no receipt to ourselves
+                self._append_incoming_ready_log(
+                    f"{sender}: Ready\t[{ts}]",
+                    meta={"id": msg_id, "seen": False} if msg_id else {"seen": False})
                 alert_sound = str(payload.get("alert_sound", "")).strip() or self.alert_sound_var.get()
                 self._focus_and_alert_main_window(alert_sound=alert_sound, alert_volume=int(self.alert_volume_var.get()))
 
