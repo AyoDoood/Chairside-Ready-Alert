@@ -1,7 +1,7 @@
 {
-  "version": "1.0.94",
+  "version": "1.0.95",
   "release_page_url": "https://github.com/AyoDoood/Chairside-Ready-Alert/releases",
-  "release_notes": "Quieter read receipts and a Mac installer fix.\n\n- The Ready button no longer turns green when someone reads your alert. The gray circles turning colored in Ready Messages show who has read it.\n- The \"Read: Room 1, Room 2\" line is now gray instead of blue.\n- Mac installer: fixed an install that could stop partway (app files copied, but no app to open) when a folder named \"Chairside Ready Alert\" was on the Desktop. The installer now only ever removes its own shortcuts.",
+  "release_notes": "Alerts stay in front until they're read.\n\n- When a Ready arrives, the Chairside Ready Alert window now stays on top of all other apps until someone clicks it. That click marks the alert as read for the sender.\n- On Mac, switching back to the app (clicking its window, its Dock icon, or Cmd-Tab) also counts as reading it.\n- Works the same on Mac and Windows.",
   "files": {
     "chairside_ready_alert.py": {
       "url": "https://raw.githubusercontent.com/AyoDoood/chairside-ready-alert/main/chairside_ready_alert.py",

@@ -123,7 +123,7 @@ _UI_FAMILY: Optional[str] = None
 
 
 APP_TITLE = "Chairside Ready Alert"
-APP_VERSION = "1.0.94"
+APP_VERSION = "1.0.95"
 
 # Maximum number of Ready-log entries shown in the widget. Older entries
 # are dropped from the display (still kept in ready_log.txt for the day).
@@ -3689,6 +3689,8 @@ class ChairsideReadyAlertApp:
             elif action == "hide_main":
                 self._hide_main_window()
             elif action == "check_updates":
+                # A floating (unread-alert) window would cover the dialog on macOS.
+                self._release_alert_pin()
                 self._check_for_updates_clicked()
             elif action == "quit":
                 self._close_from_widget()
@@ -3704,7 +3706,9 @@ class ChairsideReadyAlertApp:
         self.root.lift()
         self.root.focus_force()
         self.root.attributes("-topmost", True)
-        self.root.after(250, lambda: self.root.attributes("-topmost", False))
+        self.root.after(250, self._end_brief_topmost)
+        # Re-assert an unread-alert pin after the window was hidden/restored.
+        self.root.after(300, self._apply_alert_pin)
 
     def _on_macos_dock_reopen(self, _event: object = None) -> None:
         if self._quitting:
@@ -3777,9 +3781,34 @@ class ChairsideReadyAlertApp:
                     except Exception:
                         pass
 
+                # App activation changes, for the unread-alert pin: Tk on
+                # macOS swallows the first click on a background window (it
+                # only activates the app), so that click never reaches
+                # _on_any_click. See _on_macos_app_active.
+                def appDidBecomeActive_(self, _notification):
+                    try:
+                        self._app.queue.put(("app_active", True))
+                    except Exception:
+                        pass
+
+                def appDidResignActive_(self, _notification):
+                    try:
+                        self._app.queue.put(("app_active", False))
+                    except Exception:
+                        pass
+
             delegate = _AppDelegate.alloc().initWithApp_(app_ref)
             NSApplication.sharedApplication().setDelegate_(delegate)
             self._mac_app_delegate = delegate  # prevent GC
+            try:
+                from Foundation import NSNotificationCenter  # type: ignore
+                nc = NSNotificationCenter.defaultCenter()
+                nc.addObserver_selector_name_object_(
+                    delegate, "appDidBecomeActive:", "NSApplicationDidBecomeActiveNotification", None)
+                nc.addObserver_selector_name_object_(
+                    delegate, "appDidResignActive:", "NSApplicationDidResignActiveNotification", None)
+            except Exception as exc:
+                self._record_tray_diag(f"App activation observers failed: {exc}")
 
             # Subscribe to system wake notifications. The NSWorkspace
             # notification center is distinct from NSNotificationCenter —
@@ -6523,6 +6552,7 @@ class ChairsideReadyAlertApp:
         if changed:
             self._save_receipts()
             self.log.refresh()
+        self._release_alert_pin()
 
     def _send_read_receipt(self, sender: str, msg_id: str, tries: int = 0) -> None:
         # Straight to the sender's own server (it relays to the sender's
@@ -7127,6 +7157,8 @@ class ChairsideReadyAlertApp:
             self._on_license_refresh_result(result, user_initiated)
         elif kind == "system_wake":
             self._handle_system_wake()
+        elif kind == "app_active":
+            self._on_macos_app_active(bool(payload))
         elif kind == "local_ips":
             self._apply_local_ips(payload)
         elif kind == "bell":
@@ -7214,10 +7246,126 @@ class ChairsideReadyAlertApp:
         if sys.platform == "win32":
             self._flash_windows_taskbar(times=2)
         self._blink_main_window(rounds=4)
-        self.root.attributes("-topmost", True)
         self.root.lift()
         self.root.focus_force()
-        self.root.after(400, lambda: self.root.attributes("-topmost", False))
+        # Stay in front of every other app until someone clicks this window
+        # (that click also sends the read receipts) -- see _pin_until_read.
+        self._pin_until_read()
+
+    # ---------- Alert pin (1.0.95) ----------
+    #
+    # User requirement: after an incoming Ready the window floats above ALL
+    # other apps until someone clicks inside it, so nobody can click past an
+    # alert without it being marked read. The qualifying click runs
+    # _mark_incoming_read, which calls _release_alert_pin. On macOS the click
+    # that brings the app back from the background never reaches Tk, so the
+    # app becoming active again counts too (_on_macos_app_active).
+    #   Windows: Tk's -topmost (HWND_TOPMOST) holds, so we simply keep it on.
+    #   macOS: Tk's -topmost does NOT survive another app activating (tested:
+    #   the window falls back to normal level), so set the NSWindow level to
+    #   floating directly, and let it follow the user to other Spaces and
+    #   over full-screen apps while pinned.
+    # Other code that briefly sets -topmost must turn it off through
+    # _end_brief_topmost, which leaves a pinned window alone.
+
+    _NS_FLOATING_LEVEL = 3
+    _NS_CAN_JOIN_ALL_SPACES = 1 << 0
+    _NS_FULLSCREEN_AUXILIARY = 1 << 8
+
+    def _pin_until_read(self) -> None:
+        self._alert_pinned = True
+        self._pin_t = time.monotonic()
+        # macOS: was the app in the background when the alert came in? (The
+        # focus_force above may or may not manage to activate it.)
+        self._pin_from_background = sys.platform == "darwin" and not self._macos_app_is_active()
+        self._apply_alert_pin()
+
+    @staticmethod
+    def _macos_app_is_active() -> bool:
+        try:
+            from AppKit import NSApplication  # type: ignore
+            return bool(NSApplication.sharedApplication().isActive())
+        except Exception:
+            return True
+
+    def _on_macos_app_active(self, active: bool) -> None:
+        """macOS only. While an alert is pinned, the user bringing the app
+        to the front (clicking the floating window -- whose first click Tk
+        never sees -- or the Dock icon, or Cmd-Tab) counts as reading it.
+        Activations in the first 1.5 s after the alert are ignored: those
+        come from the alert's own focus_force."""
+        if not getattr(self, "_alert_pinned", False):
+            return
+        if not active:
+            self._pin_from_background = True
+            return
+        if self._pin_from_background and time.monotonic() - self._pin_t > 1.5:
+            self._mark_incoming_read()
+
+    def _apply_alert_pin(self) -> None:
+        if not getattr(self, "_alert_pinned", False):
+            return
+        if sys.platform == "darwin":
+            if self._macos_set_main_window_floating(True):
+                return
+        try:
+            self.root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+    def _release_alert_pin(self) -> None:
+        if not getattr(self, "_alert_pinned", False):
+            return
+        self._alert_pinned = False
+        if sys.platform == "darwin":
+            self._macos_set_main_window_floating(False)
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    def _end_brief_topmost(self) -> None:
+        """Undo a short 'pop to front' -topmost, unless an alert pin holds."""
+        if getattr(self, "_alert_pinned", False):
+            return
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    def _macos_main_nswindow(self):
+        try:
+            from AppKit import NSApplication  # type: ignore
+        except Exception:
+            return None
+        title = self.root.title()
+        for w in NSApplication.sharedApplication().windows():
+            try:
+                if str(w.title()) == title:
+                    return w
+            except Exception:
+                continue
+        return None
+
+    def _macos_set_main_window_floating(self, floating: bool) -> bool:
+        """True if the native level was set (AppKit available, window found)."""
+        try:
+            w = self._macos_main_nswindow()
+            if w is None:
+                return False
+            extra = self._NS_CAN_JOIN_ALL_SPACES | self._NS_FULLSCREEN_AUXILIARY
+            if floating:
+                w.setHidesOnDeactivate_(False)
+                w.setLevel_(self._NS_FLOATING_LEVEL)
+                w.setCollectionBehavior_(int(w.collectionBehavior()) | extra)
+            else:
+                w.setLevel_(0)  # NSNormalWindowLevel
+                w.setCollectionBehavior_(int(w.collectionBehavior()) & ~extra)
+            return True
+        except Exception as exc:
+            self._append_diag(f"macOS window level change failed: {exc}")
+            return False
+    # ---------- end alert pin ----------
 
     def _flash_windows_taskbar(self, times: int = 2) -> None:
         """Flash the taskbar/titlebar on Windows via FlashWindowEx. Equivalent
