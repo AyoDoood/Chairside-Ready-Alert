@@ -423,8 +423,14 @@ elif [[ -e "$DESKTOP_APP_LEGACY" ]]; then
   # Could be a stale Finder alias file with a .app suffix — just remove it.
   rm -f "$DESKTOP_APP_LEGACY"
 fi
-# Existing alias from a previous install (no .app suffix).
-[[ -e "$DESKTOP_ALIAS" || -L "$DESKTOP_ALIAS" ]] && rm -f "$DESKTOP_ALIAS"
+# Existing alias from a previous install (no .app suffix). Only a symlink or a
+# plain file (a Finder alias is a file) -- NEVER a folder: a real folder can
+# have this name (e.g. a source checkout on the Desktop). The old unguarded
+# `rm -f` failed on a folder and, under set -e, aborted the install before
+# the app bundle was built.
+if [[ -L "$DESKTOP_ALIAS" || -f "$DESKTOP_ALIAS" ]]; then
+  rm -f "$DESKTOP_ALIAS" || true
+fi
 
 # Remove any prior canonical bundle so we can replace it atomically.
 if [[ -d "$APP_BUNDLE" ]]; then
@@ -655,15 +661,23 @@ tell application "Finder"
   try
     set targetItem to POSIX file "$APP_BUNDLE" as alias
     set desktopFolder to (path to desktop folder)
-    -- Best-effort cleanup of any prior alias by either name.
+    -- Best-effort cleanup of any prior alias by either name. Alias files
+    -- ONLY: "every item" would also trash a real folder with this name.
     try
-      delete (every item of desktopFolder whose name is "Chairside Ready Alert")
+      delete (every alias file of desktopFolder whose name is "Chairside Ready Alert")
     end try
     try
-      delete (every item of desktopFolder whose name is "Chairside Ready Alert.app")
+      delete (every alias file of desktopFolder whose name is "Chairside Ready Alert.app")
     end try
     set newAlias to make new alias file at desktopFolder to targetItem
-    set name of newAlias to "Chairside Ready Alert"
+    try
+      set name of newAlias to "Chairside Ready Alert"
+    on error
+      -- Name taken by a real folder/file: use a distinct name instead.
+      try
+        set name of newAlias to "Chairside Ready Alert App"
+      end try
+    end try
   end try
 end tell
 OSA

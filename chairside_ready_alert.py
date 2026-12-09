@@ -123,7 +123,7 @@ _UI_FAMILY: Optional[str] = None
 
 
 APP_TITLE = "Chairside Ready Alert"
-APP_VERSION = "1.0.93"
+APP_VERSION = "1.0.94"
 
 # Maximum number of Ready-log entries shown in the widget. Older entries
 # are dropped from the display (still kept in ready_log.txt for the day).
@@ -2608,10 +2608,11 @@ class ReadyLog(tk.Canvas):
                     self.create_text(tx, cy, text=shown, anchor="w", fill=sub, font=f)
             if read_line:
                 rf = self._font(9, "bold")
-                _draw_check(self, tx + _px(5), y - _px(11), _px(9), th["accent"], width=_px(2))
+                # Gray on purpose (user request): the colored circles are the pop.
+                _draw_check(self, tx + _px(5), y - _px(11), _px(9), sub, width=_px(2))
                 self.create_text(tx + _px(14), y - _px(11),
                                  text=_elide(rf, read_line, right - tx - _px(14)),
-                                 anchor="w", fill=th["accent"], font=rf)
+                                 anchor="w", fill=sub, font=rf)
             if ts:
                 self.create_text(right, cy, text=ts, anchor="e", fill=sub, font=ts_f)
             self.create_line(tx, y - rh, right, y - rh, fill=border)
@@ -3192,7 +3193,6 @@ class ChairsideReadyAlertApp:
         self._receipts_out: list[dict] = []
         self._receipts_in: list[dict] = []
         self._out_by_id: dict[str, dict] = {}
-        self._out_sent_mono: dict[str, float] = {}
         self._pending_receipts: list[list] = []  # [sender, id, tries]
         # Any click in the main window marks incoming Readys as read.
         self.root.bind_all("<ButtonPress-1>", self._on_any_click, add="+")
@@ -6222,8 +6222,6 @@ class ChairsideReadyAlertApp:
             meta["text"], meta["ts"] = body, ts
             self._receipts_out.append(meta)
             self._out_by_id[meta["id"]] = meta
-            if persist:
-                self._out_sent_mono[meta["id"]] = time.monotonic()
         self.log.add_outgoing(body, ts, animate=persist, meta=meta)
         self._trim_log_to_max_entries()
         if persist:
@@ -6389,7 +6387,6 @@ class ChairsideReadyAlertApp:
                 self.log.clear()
                 self._receipts_out, self._receipts_in = [], []
                 self._out_by_id.clear()
-                self._out_sent_mono.clear()
                 try:
                     os.remove(self._receipts_path())
                 except OSError:
@@ -6447,8 +6444,7 @@ class ChairsideReadyAlertApp:
     # "to": [sender], "id": id} to the sender's server, which relays it to
     # the sender (MessageServer._relay_read). Sender: the target's initials
     # circle turns from gray to the theme color, the latest send shows
-    # "Read: Room 1, Room 2", and the Ready button flashes "Read by ..."
-    # for a couple of minutes after a send. Peers on 1.0.92 or older send
+    # "Read: Room 1, Room 2" (gray text). Peers on 1.0.92 or older send
     # no ids / receipts, so their circles just stay gray.
     #
     # Persistence: a sidecar <user_data_dir>/ready_receipts.json for the
@@ -6568,15 +6564,9 @@ class ChairsideReadyAlertApp:
         meta["read"][name] = now_str_short()
         self._append_diag(f"{name} read your Ready ({meta.get('ts', '')})")
         self._save_receipts()
+        # No Ready-button flash on a read (user request): the log's gray ->
+        # colored circles are the only signal.
         self.log.refresh()
-        sent = self._out_sent_mono.get(msg_id)
-        btn = getattr(self, "_ready_btn_widget", None)
-        if (btn is not None and meta is self.log.latest_out and sent is not None
-                and time.monotonic() - sent < 120):
-            try:
-                btn.show_sent("Read by " + ", ".join(meta["read"]))
-            except tk.TclError:
-                pass
     # ---------- end read receipts ----------
 
     def _open_connection_log_window(self) -> None:

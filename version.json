@@ -1,7 +1,7 @@
 {
-  "version": "1.0.93",
+  "version": "1.0.94",
   "release_page_url": "https://github.com/AyoDoood/Chairside-Ready-Alert/releases",
-  "release_notes": "Read receipts for Ready alerts.\n\n- When a station clicks its window after a Ready arrives, the sender sees it was read. In Ready Messages, each station's initials circle in \"Sent to\" starts gray and turns colored once that station has read it.\n- Your latest send shows \"Read: Room 1, Room 2\", adding names as more stations read it. Hover over a Sent row to see when each station read it.\n- The Ready button briefly shows \"Read by ...\" when someone reads your alert.\n- On the receiving station, the NEW tag changes to SEEN after a click.\n- All stations need this update for read receipts to show.",
+  "release_notes": "Quieter read receipts and a Mac installer fix.\n\n- The Ready button no longer turns green when someone reads your alert. The gray circles turning colored in Ready Messages show who has read it.\n- The \"Read: Room 1, Room 2\" line is now gray instead of blue.\n- Mac installer: fixed an install that could stop partway (app files copied, but no app to open) when a folder named \"Chairside Ready Alert\" was on the Desktop. The installer now only ever removes its own shortcuts.",
   "files": {
     "chairside_ready_alert.py": {
       "url": "https://raw.githubusercontent.com/AyoDoood/chairside-ready-alert/main/chairside_ready_alert.py",
